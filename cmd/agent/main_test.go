@@ -100,7 +100,8 @@ func TestMakeJSONRequest_Success(t *testing.T) {
 			}
 
 			logger := zap.NewNop().Sugar()
-			err := makeJSONRequest(tt.metrics, cfg, logger)
+			// Отправляем батч из одного элемента
+			err := makeJSONBatchRequest([]models.Metrics{tt.metrics}, cfg, logger)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -126,18 +127,25 @@ func TestMakeJSONRequest_Success(t *testing.T) {
 				t.Fatalf("failed to decompress: %v", err)
 			}
 
-			var got models.Metrics
+			// Десериализуем в СРЕЗ, так как мы отправляли срез
+			var got []models.Metrics
 			if err := json.Unmarshal(decompressed, &got); err != nil {
 				t.Fatalf("invalid json: %v", err)
 			}
-			if got.ID != tt.metrics.ID || got.MType != tt.metrics.MType {
-				t.Errorf("id/type = %s/%s, want %s/%s", got.ID, got.MType, tt.metrics.ID, tt.metrics.MType)
+
+			if len(got) != 1 {
+				t.Fatalf("expected 1 metric, got %d", len(got))
 			}
-			if tt.metrics.Value != nil && (got.Value == nil || *got.Value != *tt.metrics.Value) {
-				t.Errorf("value = %v, want %v", got.Value, tt.metrics.Value)
+
+			// Сравниваем первый элемент
+			if got[0].ID != tt.metrics.ID || got[0].MType != tt.metrics.MType {
+				t.Errorf("id/type = %s/%s, want %s/%s", got[0].ID, got[0].MType, tt.metrics.ID, tt.metrics.MType)
 			}
-			if tt.metrics.Delta != nil && (got.Delta == nil || *got.Delta != *tt.metrics.Delta) {
-				t.Errorf("delta = %v, want %v", got.Delta, tt.metrics.Delta)
+			if tt.metrics.Value != nil && (got[0].Value == nil || *got[0].Value != *tt.metrics.Value) {
+				t.Errorf("value = %v, want %v", got[0].Value, tt.metrics.Value)
+			}
+			if tt.metrics.Delta != nil && (got[0].Delta == nil || *got[0].Delta != *tt.metrics.Delta) {
+				t.Errorf("delta = %v, want %v", got[0].Delta, tt.metrics.Delta)
 			}
 		})
 	}

@@ -10,7 +10,15 @@ import (
 	"github.com/DaMuG1337/MetricServices/internal/handler"
 	"github.com/DaMuG1337/MetricServices/internal/storage"
 	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
 )
+
+// Вспомогательная функция для создания App с пустым логгером (чтобы не засорять вывод тестов)
+func newTestApp(s handler.Storage) *handler.App {
+	// zap.NewNop() создаёт "пустой" логгер, который ничего не пишет
+	nopLogger := zap.NewNop().Sugar()
+	return handler.NewApp(s, nil, nopLogger)
+}
 
 func TestApp_postMetrics(t *testing.T) {
 	tests := []struct {
@@ -30,11 +38,11 @@ func TestApp_postMetrics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage, err := storage.NewMemStorage("", false)
+			st, err := storage.NewMemStorage("", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			app := handler.NewApp(storage, nil)
+			app := newTestApp(st)
 
 			r := chi.NewRouter()
 			r.Post("/update/{type}/{name}/{value}", app.PostMetrics)
@@ -45,7 +53,6 @@ func TestApp_postMetrics(t *testing.T) {
 
 			if w.Code != tt.wantCode {
 				t.Errorf("Не так = %v, Надо бы так %v", w.Code, tt.wantCode)
-				return
 			}
 		})
 	}
@@ -66,13 +73,13 @@ func TestApp_getMetrics(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage, err := storage.NewMemStorage("", false)
+			st, err := storage.NewMemStorage("", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			storage.SetGauge("Alloc", 123)
-			storage.SetCounter("PollCount", 42)
-			app := handler.NewApp(storage, nil)
+			st.SetGauge("Alloc", 123)
+			st.SetCounter("PollCount", 42)
+			app := newTestApp(st)
 
 			r := chi.NewRouter()
 			r.Get("/value/{type}/{name}", app.GetMetrics)
@@ -87,7 +94,6 @@ func TestApp_getMetrics(t *testing.T) {
 			}
 			if w.Body.String() != tt.wantValue {
 				t.Errorf("Ожидалось тело %q, получено %q", tt.wantValue, w.Body.String())
-				return
 			}
 		})
 	}
@@ -111,11 +117,12 @@ func TestApp_postJSONMetrics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage, err := storage.NewMemStorage("", false)
+			st, err := storage.NewMemStorage("", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			app := handler.NewApp(storage, nil)
+			app := newTestApp(st)
+
 			r := chi.NewRouter()
 			r.Post("/update", app.PostMetricsJSON)
 
@@ -195,13 +202,13 @@ func TestApp_getJSONMetrics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage, err := storage.NewMemStorage("", false)
+			st, err := storage.NewMemStorage("", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			tt.setup(storage)
+			tt.setup(st)
 
-			app := handler.NewApp(storage, nil)
+			app := newTestApp(st)
 
 			r := chi.NewRouter()
 			r.Post("/value", app.GetMetricsJSON)
@@ -221,17 +228,16 @@ func TestApp_getJSONMetrics(t *testing.T) {
 }
 
 func TestApp_CheckDB(t *testing.T) {
-	// 1. Создаем мок базы
 	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
 	if err != nil {
 		t.Fatalf("Ошибка создания sqlmock: %v", err)
 	}
 	defer db.Close()
 
-	// 2. Создаем App БЕЗ базы
-	app := handler.NewApp(nil, nil)
+	// Создаем App БЕЗ базы (передаём nil в storage)
+	app := newTestApp(nil)
 
-	// 3. Получаем хендлер, передав ему мок-базу
+	// Получаем хендлер, передав ему мок-базу
 	handlerFunc := app.CheckDB(db)
 
 	tests := []struct {
@@ -245,21 +251,17 @@ func TestApp_CheckDB(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Настраиваем мок
 			if tt.mockPingErr != nil {
 				mock.ExpectPing().WillReturnError(tt.mockPingErr)
 			} else {
 				mock.ExpectPing().WillReturnError(nil)
 			}
 
-			// Делаем запрос
 			req := httptest.NewRequest(http.MethodGet, "/ping", nil)
 			w := httptest.NewRecorder()
 
-			// Вызываем полученный хендлер
 			handlerFunc(w, req)
 
-			// Проверяем статус
 			if w.Code != tt.wantCode {
 				t.Errorf("код = %d, ожидался %d", w.Code, tt.wantCode)
 			}

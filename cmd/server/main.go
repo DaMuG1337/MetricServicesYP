@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -27,18 +28,21 @@ func main() {
 
 	var metricsStorage handler.Storage
 	var database *sql.DB
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	if cfg.DSN != "" {
 		database, err = db.NewBD(cfg.DSN, logger)
 		if err != nil {
 			logger.Errorw("не удалось подключиться к БД", "error", err)
 		} else {
-			defer database.Close()
 			if err := migrations.Migrate(database, logger); err != nil {
 				logger.Errorw("ошибка применения миграций", "error", err)
 				database.Close()
 				database = nil
 			} else {
 				metricsStorage = storage.NewDBStorage(database, logger)
+				defer database.Close()
 			}
 		}
 	}
@@ -51,20 +55,20 @@ func main() {
 		}
 	}
 
-	if err := run(cfg, metricsStorage, database, logger); err != nil {
-		logger.Errorw("Ошибка запуска сервера", "error", err)
+	if err := run(ctx, cfg, metricsStorage, database, logger); err != nil {
+		logger.Fatalw("Ошибка запуска сервера", "error", err)
 	}
 }
 
-func run(cfg config.ConfigServer, metricsStorage handler.Storage, database *sql.DB, logger *zap.SugaredLogger) error {
+func run(ctx context.Context, cfg config.ConfigServer, metricsStorage handler.Storage, database *sql.DB, logger *zap.SugaredLogger) error {
 	var onUpdate func()
 	if database == nil {
 		onUpdate = filesave.SyncSaveFile(cfg.Save.FilePath, cfg.Save.Interval, metricsStorage, logger)
 	}
 	if database == nil && cfg.Save.Interval > 0 {
-		go filesave.RunSaveMetrics(cfg.Save.FilePath, cfg.Save.Interval, metricsStorage, logger)
+		go filesave.RunSaveMetrics(ctx, cfg.Save.FilePath, cfg.Save.Interval, metricsStorage, logger)
 	}
-	app := handler.NewApp(metricsStorage, onUpdate)
+	app := handler.NewApp(metricsStorage, onUpdate, logger)
 	r := chi.NewRouter()
 
 	r.Use(logpkg.LogResponse(logger))
@@ -78,6 +82,8 @@ func run(cfg config.ConfigServer, metricsStorage handler.Storage, database *sql.
 	r.Get("/value/{type}/{name}", app.GetMetrics)
 	r.Get("/", app.GetAllMetrics)
 	r.Get("/ping", app.CheckDB(database))
+	r.Post("/updates/", app.UpdateMetrics)
+	r.Post("/updates", app.UpdateMetrics)
 
 	return http.ListenAndServe(cfg.FlagRunAddr, r)
 }

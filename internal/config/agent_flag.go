@@ -51,5 +51,18 @@ func AgentFlags(logger *zap.SugaredLogger) ConfigAgent {
 			logger.Infof("невалидный POLL_INTERVAL=%q: %v", v, err)
 		}
 	}
+
+	if c.Poll.FlagPollInterval <= 0 {
+		logger.Infof("невалидный POLL_INTERVAL=%d, используется значение по умолчанию 2", c.Poll.FlagPollInterval)
+		c.Poll.FlagPollInterval = 2
+	}
+	if c.Poll.FlagReportInterval <= 0 {
+		logger.Infof("невалидный REPORT_INTERVAL=%d, используется значение по умолчанию 10", c.Poll.FlagReportInterval)
+		c.Poll.FlagReportInterval = 10
+	}
+	if c.Poll.FlagReportInterval < c.Poll.FlagPollInterval {
+		logger.Infof("REPORT_INTERVAL=%d меньше POLL_INTERVAL=%d, используется POLL_INTERVAL", c.Poll.FlagReportInterval, c.Poll.FlagPollInterval)
+		c.Poll.FlagReportInterval = c.Poll.FlagPollInterval
+	}
 	return c
 }

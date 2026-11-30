@@ -1,6 +1,7 @@
 package filesave
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -268,7 +269,9 @@ func TestRunSaveMetrics(t *testing.T) {
 			tt.setup(st)
 
 			log := zap.NewNop().Sugar()
-			go RunSaveMetrics(path, tt.interval, st, log)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go RunSaveMetrics(ctx, path, tt.interval, st, log)
 
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {

@@ -1,6 +1,7 @@
 package filesave
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -62,14 +63,19 @@ func LoadToFile(filename string) ([]models.Metrics, error) {
 	return metrics, nil
 }
 
-func RunSaveMetrics(filePath string, interval int, storage handler.Storage, logger *zap.SugaredLogger) {
+func RunSaveMetrics(ctx context.Context, filePath string, interval int, storage handler.Storage, logger *zap.SugaredLogger) {
 	ticker := time.NewTicker(time.Duration(interval) * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		metrics := storage.GetAllMetrics()
-		if err := SaveToFile(filePath, metrics); err != nil {
-			logger.Errorw("Ошибка сохранения", "ошибочка:", err)
+	for {
+		select {
+		case <-ticker.C:
+			metrics := storage.GetAllMetrics()
+			if err := SaveToFile(filePath, metrics); err != nil {
+				logger.Errorw("Ошибка сохранения", "ошибочка:", err)
+			}
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -80,7 +86,7 @@ func SyncSaveFile(filePath string, interval int, storage handler.Storage, logger
 	}
 	return func() {
 		if err := SaveToFile(filePath, storage.GetAllMetrics()); err != nil {
-			logger.Errorw("Ошибка синхронного сохранения", err)
+			logger.Errorw("Ошибка синхронного сохранения", "error", err)
 		}
 	}
 }

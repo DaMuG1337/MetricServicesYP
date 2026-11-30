@@ -88,52 +88,59 @@ func addMetric(met runtime.MemStats, m *Metrics) {
 }
 
 func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) {
+	// 1. Собираем батч
+	var batch []models.Metrics
+
 	for name, value := range m.gauge {
 		v := value
-		if err := makeJSONRequest(models.Metrics{
+		batch = append(batch, models.Metrics{
 			ID:    name,
 			MType: models.Gauge,
 			Value: &v,
-		}, cfg, logger); err != nil {
-			logger.Errorw("ошибка отправки gauge",
-				"name", name,
-				"error", err,
-			)
-		}
+		})
 	}
 	for name, value := range m.counter {
 		v := value
-		if err := makeJSONRequest(models.Metrics{
+		batch = append(batch, models.Metrics{
 			ID:    name,
 			MType: models.Counter,
 			Delta: &v,
-		}, cfg, logger); err != nil {
-			logger.Errorw("ошибка отправки counter",
-				"name", name,
-				"error", err,
-			)
+		})
+	}
+
+	// 2. Если батч не пустой — отправляем
+	if len(batch) > 0 {
+		if err := makeJSONBatchRequest(batch, cfg, logger); err != nil {
+			logger.Errorw("ошибка отправки батча", "error", err)
 		}
 	}
-	m.counter["PollCount"] = 0 // обнуляю счетчик после отправки
+
+	// 3. Сбрасываем счётчик
+	m.counter["PollCount"] = 0
 }
 
-func makeJSONRequest(m models.Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) error {
-	body, err := json.Marshal(m)
+func makeJSONBatchRequest(metrics []models.Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) error {
+	body, err := json.Marshal(metrics)
 	if err != nil {
 		return err
 	}
+
+	// 2. Сжимаем
 	compressed, err := compress.Compress(body)
 	if err != nil {
 		return err
 	}
+
+	// 3. Формируем URL (обрати внимание на /updates/)
+	url := fmt.Sprintf("http://%s/updates/", cfg.Server.FlagRunAddr)
 	start := time.Now()
-	url := fmt.Sprintf("http://%s/update", cfg.Server.FlagRunAddr)
 
 	logger.Infow("request",
 		"URL", url,
 		"Метод", "POST",
 	)
 
+	// 4. Создаём запрос
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressed))
 	if err != nil {
 		return err
@@ -141,20 +148,22 @@ func makeJSONRequest(m models.Metrics, cfg config.ConfigAgent, logger *zap.Sugar
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 
+	// 5. Отправляем
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
+	// 6. Проверяем ответ
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("запрос выполнен с кодом %d", resp.StatusCode)
 	}
 
 	logger.Infow("response",
 		"Статус", resp.StatusCode,
-		"Размер", len(body),
-		"Вермя выполнения", time.Since(start),
+		"Размер", len(compressed),
+		"Время выполнения", time.Since(start),
 	)
 	return nil
 }

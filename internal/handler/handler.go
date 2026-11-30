@@ -9,15 +9,17 @@ import (
 
 	"github.com/DaMuG1337/MetricServices/internal/models"
 	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
 )
 
 type App struct {
 	storage  Storage
 	onUpdate func()
+	logger   *zap.SugaredLogger
 }
 
-func NewApp(storage Storage, onUpdate func()) *App {
-	return &App{storage: storage, onUpdate: onUpdate}
+func NewApp(storage Storage, onUpdate func(), logger *zap.SugaredLogger) *App {
+	return &App{storage: storage, onUpdate: onUpdate, logger: logger}
 }
 
 func (a *App) PostMetricsJSON(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +39,11 @@ func (a *App) PostMetricsJSON(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		a.storage.SetGauge(req.ID, *req.Value)
+		if err := a.storage.SetGauge(req.ID, *req.Value); err != nil {
+			a.logger.Errorw("ошибка записи gauge", "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if a.onUpdate != nil {
 			a.onUpdate()
 		}
@@ -48,7 +54,11 @@ func (a *App) PostMetricsJSON(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		a.storage.AddCounter(req.ID, *req.Delta)
+		if err := a.storage.AddCounter(req.ID, *req.Delta); err != nil {
+			a.logger.Errorw("ошибка записи counter", "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if a.onUpdate != nil {
 			a.onUpdate()
 		}
@@ -109,7 +119,11 @@ func (a *App) PostMetrics(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		a.storage.SetGauge(nameMetric, val)
+		if err := a.storage.SetGauge(nameMetric, val); err != nil {
+			a.logger.Errorw("ошибка записи gauge", "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if a.onUpdate != nil {
 			a.onUpdate()
 		}
@@ -121,7 +135,11 @@ func (a *App) PostMetrics(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		a.storage.AddCounter(nameMetric, val)
+		if err := a.storage.AddCounter(nameMetric, val); err != nil {
+			a.logger.Errorw("ошибка записи counter", "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if a.onUpdate != nil {
 			a.onUpdate()
 		}
@@ -186,4 +204,42 @@ func (a *App) CheckDB(db *sql.DB) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+func (a *App) UpdateMetrics(w http.ResponseWriter, r *http.Request) {
+	var metrics []models.Metrics
+	if err := json.NewDecoder(r.Body).Decode(&metrics); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	for _, m := range metrics {
+		if m.ID == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch m.MType {
+		case models.Gauge:
+			if m.Value == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		case models.Counter:
+			if m.Delta == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
+	if err := a.storage.UpdateMetrics(r.Context(), metrics); err != nil {
+		a.logger.Errorw("ошибка батчевого обновления", "error", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if a.onUpdate != nil {
+		a.onUpdate()
+	}
+	w.WriteHeader(http.StatusOK)
 }

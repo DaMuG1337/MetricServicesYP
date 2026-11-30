@@ -15,13 +15,13 @@ var migrationFiles embed.FS
 
 func Migrate(database *sql.DB, logger *zap.SugaredLogger) error {
 	if database == nil {
-		logger.Error("База данных пустая")
+		logger.Errorw("База данных пустая")
 		return fmt.Errorf("database is nil")
 	}
 
 	dir, err := migrationFiles.ReadDir(".")
 	if err != nil {
-		logger.Error("Ошибка чтения файлов миграции")
+		logger.Errorw("ошибка чтения файлов миграции", "error", err)
 		return err
 	}
 
@@ -30,7 +30,7 @@ func Migrate(database *sql.DB, logger *zap.SugaredLogger) error {
 
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
-		logger.Error("Ошибка BeginTx")
+		logger.Errorw("ошибка начала транзакции", "error", err)
 		return err
 	}
 	defer tx.Rollback()
@@ -38,16 +38,16 @@ func Migrate(database *sql.DB, logger *zap.SugaredLogger) error {
 	for _, entry := range dir {
 		file, err := migrationFiles.ReadFile(entry.Name())
 		if err != nil {
-			logger.Error("Ошибка чтения файла")
+			logger.Errorw("Ошибка чтения файла", "error", err)
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, string(file)); err != nil {
-			logger.Error("Ошибка выполнения миграции")
+			logger.Errorw("ошибка выполнения миграции", "error", err)
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		logger.Error("Ошибка выполнения Commit")
+		logger.Errorw("ошибка коммита транзакции", "error", err)
 		return err
 	}
 	return nil

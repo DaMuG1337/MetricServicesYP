@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"sync"
@@ -28,10 +29,11 @@ func NewMemStorage(filePath string, restore bool) (*MemStorage, error) {
 	return m, nil
 }
 
-func (m *MemStorage) SetGauge(name string, value float64) {
+func (m *MemStorage) SetGauge(name string, value float64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.gauge[name] = value
+	return nil
 }
 
 func (m *MemStorage) GetGauge(name string) (float64, bool) {
@@ -48,16 +50,18 @@ func (m *MemStorage) GetCounter(name string) (int64, bool) {
 	return v, ok
 }
 
-func (m *MemStorage) SetCounter(name string, value int64) {
+func (m *MemStorage) SetCounter(name string, value int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.counter[name] = value
+	return nil
 }
 
-func (m *MemStorage) AddCounter(name string, val int64) {
+func (m *MemStorage) AddCounter(name string, val int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.counter[name] += val
+	return nil
 }
 
 func (m *MemStorage) GetAllGauges() map[string]float64 {
@@ -112,6 +116,25 @@ func (m *MemStorage) LoadFromFile(filePath string) error {
 	if err := json.Unmarshal(data, &metrics); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, metric := range metrics {
+		switch metric.MType {
+		case models.Gauge:
+			if metric.Value != nil {
+				m.gauge[metric.ID] = *metric.Value
+			}
+		case models.Counter:
+			if metric.Delta != nil {
+				m.counter[metric.ID] += *metric.Delta
+			}
+		}
+	}
+	return nil
+}
+
+func (m *MemStorage) UpdateMetrics(ctx context.Context, metrics []models.Metrics) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

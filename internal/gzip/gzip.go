@@ -16,10 +16,7 @@ type compressWriter struct {
 }
 
 func newCompressWriter(w http.ResponseWriter) *compressWriter {
-	return &compressWriter{
-		w:  w,
-		zw: gzip.NewWriter(w),
-	}
+	return &compressWriter{w: w}
 }
 
 func (c *compressWriter) Header() http.Header {
@@ -36,6 +33,7 @@ func (c *compressWriter) WriteHeader(statusCode int) {
 	if statusCode < 300 && (strings.HasPrefix(h, "application/json") || strings.HasPrefix(h, "text/html")) {
 		c.w.Header().Set("Content-Encoding", "gzip")
 		c.compress = true
+		c.zw = gzip.NewWriter(c.w)
 	}
 	c.w.WriteHeader(statusCode)
 }
