@@ -32,11 +32,11 @@ func main() {
 	defer cancel()
 
 	if cfg.DSN != "" {
-		database, err = db.NewBD(cfg.DSN, logger)
+		database, err = db.NewBD(ctx, cfg.DSN, logger)
 		if err != nil {
 			logger.Errorw("не удалось подключиться к БД", "error", err)
 		} else {
-			if err := migrations.Migrate(database, logger); err != nil {
+			if err := migrations.Migrate(ctx, database, logger); err != nil {
 				logger.Errorw("ошибка применения миграций", "error", err)
 				database.Close()
 				database = nil

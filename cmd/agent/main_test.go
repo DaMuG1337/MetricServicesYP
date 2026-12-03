@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/DaMuG1337/MetricServices/internal/config"
@@ -148,5 +149,92 @@ func TestMakeJSONRequest_Success(t *testing.T) {
 				t.Errorf("delta = %v, want %v", got[0].Delta, tt.metrics.Delta)
 			}
 		})
+	}
+}
+
+func TestMakeJSONBatchRequest_RetriesTransientStatus(t *testing.T) {
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := config.ConfigAgent{
+		Server: config.ServerConfig{
+			FlagRunAddr: strings.TrimPrefix(srv.URL, "http://"),
+		},
+	}
+	metrics := []models.Metrics{{
+		ID:    "Alloc",
+		MType: models.Gauge,
+		Value: floatPtr(123.45),
+	}}
+
+	if err := makeJSONBatchRequest(metrics, cfg, zap.NewNop().Sugar()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want 2", got)
+	}
+}
+
+func TestMakeJSONBatchRequest_DoesNotRetryPermanentStatus(t *testing.T) {
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	cfg := config.ConfigAgent{
+		Server: config.ServerConfig{
+			FlagRunAddr: strings.TrimPrefix(srv.URL, "http://"),
+		},
+	}
+	metrics := []models.Metrics{{
+		ID:    "Alloc",
+		MType: models.Gauge,
+		Value: floatPtr(1),
+	}}
+
+	if err := makeJSONBatchRequest(metrics, cfg, zap.NewNop().Sugar()); err == nil {
+		t.Fatal("expected error for 400 status")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1", got)
+	}
+}
+func TestRangeMetrics_KeepsPollCountWhenSendingFails(t *testing.T) {
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := config.ConfigAgent{
+		Server: config.ServerConfig{
+			FlagRunAddr: strings.TrimPrefix(srv.URL, "http://"),
+		},
+	}
+	m := &Metrics{
+		gauge:   map[string]float64{},
+		counter: map[string]int64{"PollCount": 7},
+	}
+
+	rangeMetrics(m, cfg, zap.NewNop().Sugar())
+
+	if got := calls.Load(); got != sendMetricsMaxAttempts {
+		t.Fatalf("calls = %d, want %d", got, sendMetricsMaxAttempts)
+	}
+	if got := m.counter["PollCount"]; got != 7 {
+		t.Fatalf("PollCount = %d, want 7", got)
 	}
 }

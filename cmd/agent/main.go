@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"runtime"
 	"time"
@@ -16,6 +19,14 @@ import (
 	"github.com/DaMuG1337/MetricServices/internal/models"
 	"go.uber.org/zap"
 )
+
+const (
+	sendMetricsMaxAttempts = 3                      // кол-во попыток максимум
+	sendMetricsBaseDelay   = 100 * time.Millisecond // задержка
+	sendMetricsTimeout     = 5 * time.Second        // окончательное максимальное время
+)
+
+var sendClient = &http.Client{Timeout: sendMetricsTimeout}
 
 // инициализирую метрику с 2 типами
 type Metrics struct {
@@ -112,6 +123,8 @@ func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger)
 	if len(batch) > 0 {
 		if err := makeJSONBatchRequest(batch, cfg, logger); err != nil {
 			logger.Errorw("ошибка отправки батча", "error", err)
+
+			return
 		}
 	}
 
@@ -122,48 +135,120 @@ func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger)
 func makeJSONBatchRequest(metrics []models.Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) error {
 	body, err := json.Marshal(metrics)
 	if err != nil {
+		logger.Errorw("Ошибка на этапе считывания JSON", "error", err)
 		return err
 	}
 
-	// 2. Сжимаем
 	compressed, err := compress.Compress(body)
 	if err != nil {
+		logger.Errorw("Ошибка на этапе сжатия JSON", "error", err)
 		return err
 	}
 
-	// 3. Формируем URL (обрати внимание на /updates/)
 	url := fmt.Sprintf("http://%s/updates/", cfg.Server.FlagRunAddr)
 	start := time.Now()
 
-	logger.Infow("request",
-		"URL", url,
-		"Метод", "POST",
-	)
+	var lastErr error
+	for attempt := 1; attempt <= sendMetricsMaxAttempts; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressed))
+		if err != nil {
+			logger.Errorw("Ошибка на этапе выполнения запроса", "error", err)
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
 
-	// 4. Создаём запрос
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressed))
-	if err != nil {
-		return err
+		logger.Infow("request",
+			"URL", url,
+			"Метод", http.MethodPost,
+			"Попытка", attempt,
+		)
+
+		resp, err := sendClient.Do(req)
+		if err != nil {
+			lastErr = err
+			logger.Warnw("Ошибка на этапе отправки запроса", "error", err, "Попытка", attempt)
+
+			if !isRetriableSendError(err) || attempt == sendMetricsMaxAttempts {
+				return fmt.Errorf("отправка батча: %w", err)
+			}
+
+			time.Sleep(sendMetricsBackoff(attempt))
+			continue
+		}
+
+		status := resp.StatusCode
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			logger.Warnw("Ошибка закрытия тела ответа", "error", closeErr)
+		}
+
+		if status == http.StatusOK {
+			logger.Infow("response",
+				"Статус", status,
+				"Размер", len(compressed),
+				"Время выполнения", time.Since(start),
+				"Попыток", attempt,
+			)
+			return nil
+		}
+
+		lastErr = fmt.Errorf("запрос выполнен с кодом %d", status)
+		logger.Warnw("Неожиданный статус ответа", "Статус", status, "Попытка", attempt)
+
+		if !isRetriableHTTPStatus(status) || attempt == sendMetricsMaxAttempts {
+			return lastErr
+		}
+
+		time.Sleep(sendMetricsBackoff(attempt))
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
 
-	// 5. Отправляем
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
+	return lastErr
+}
+
+func sendMetricsBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
 	}
-	defer resp.Body.Close()
+	return sendMetricsBaseDelay * time.Duration(1<<(attempt-1))
+}
 
-	// 6. Проверяем ответ
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("запрос выполнен с кодом %d", resp.StatusCode)
+func isRetriableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+func isRetriableSendError(err error) bool {
+	if err == nil {
+		return false
 	}
 
-	logger.Infow("response",
-		"Статус", resp.StatusCode,
-		"Размер", len(compressed),
-		"Время выполнения", time.Since(start),
-	)
-	return nil
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary || dnsErr.IsNotFound
+	}
+
+	return false
 }
