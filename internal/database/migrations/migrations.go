@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	migrateMaxAttempts    = 5
 	migrateAttemptTimeout = 15 * time.Second
 )
 
@@ -22,21 +21,19 @@ var migrationFiles embed.FS
 
 func Migrate(ctx context.Context, database *sql.DB, logger *zap.SugaredLogger) error {
 	if database == nil {
-		logger.Errorw("База данных пустая")
 		return fmt.Errorf("database is nil")
 	}
 
 	dir, err := migrationFiles.ReadDir(".")
 	if err != nil {
-		logger.Errorw("ошибка чтения файлов миграции", "error", err)
-		return err
+		return fmt.Errorf("чтение файлов миграции: %w", err)
 	}
 
 	var lastErr error
 
-	for attempt := 1; attempt <= migrateMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= db.MaxAttempts; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, migrateAttemptTimeout)
-		err := migrateOnce(attemptCtx, database, dir, logger)
+		err := migrateOnce(attemptCtx, database, dir)
 		cancel()
 
 		if err == nil {
@@ -44,11 +41,12 @@ func Migrate(ctx context.Context, database *sql.DB, logger *zap.SugaredLogger) e
 		}
 
 		lastErr = err
-		logger.Warnw("ошибка применения миграций", "попытка", attempt, "error", err)
 
-		if !db.IsRetriableDBError(err) || attempt == migrateMaxAttempts {
+		if !db.IsRetriableDBError(err) || attempt == db.MaxAttempts {
 			break
 		}
+
+		logger.Warnw("ошибка применения миграций", "попытка", attempt, "error", err)
 
 		if err := db.WaitRetry(ctx, attempt); err != nil {
 			lastErr = err
@@ -59,29 +57,25 @@ func Migrate(ctx context.Context, database *sql.DB, logger *zap.SugaredLogger) e
 	return lastErr
 }
 
-func migrateOnce(ctx context.Context, database *sql.DB, dir []fs.DirEntry, logger *zap.SugaredLogger) error {
+func migrateOnce(ctx context.Context, database *sql.DB, dir []fs.DirEntry) error {
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
-		logger.Errorw("ошибка начала транзакции", "error", err)
-		return err
+		return fmt.Errorf("начало транзакции миграции: %w", err)
 	}
 	defer tx.Rollback()
 
 	for _, entry := range dir {
 		file, err := migrationFiles.ReadFile(entry.Name())
 		if err != nil {
-			logger.Errorw("Ошибка чтения файла", "error", err)
-			return err
+			return fmt.Errorf("чтение файла %s: %w", entry.Name(), err)
 		}
 		if _, err := tx.ExecContext(ctx, string(file)); err != nil {
-			logger.Errorw("ошибка выполнения миграции", "error", err)
-			return err
+			return fmt.Errorf("выполнение миграции %s: %w", entry.Name(), err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		logger.Errorw("ошибка коммита транзакции", "error", err)
-		return err
+		return fmt.Errorf("коммит транзакции миграции: %w", err)
 	}
 	return nil
 }

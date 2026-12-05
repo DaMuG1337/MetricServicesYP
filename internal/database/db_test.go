@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 )
@@ -41,15 +42,15 @@ func TestIsRetriableDBError(t *testing.T) {
 		{name: "dns timeout", err: &net.DNSError{IsTimeout: true}, want: true},
 		{name: "dns temporary", err: &net.DNSError{IsTemporary: true}, want: true},
 		{name: "dns not found", err: &net.DNSError{IsNotFound: true}, want: true},
-		{name: "postgres serialization", err: &pgconn.PgError{Code: "40001"}, want: true},
-		{name: "postgres deadlock", err: &pgconn.PgError{Code: "40P01"}, want: true},
-		{name: "postgres admin shutdown", err: &pgconn.PgError{Code: "57P01"}, want: true},
-		{name: "postgres crash shutdown", err: &pgconn.PgError{Code: "57P02"}, want: true},
-		{name: "postgres cannot connect now", err: &pgconn.PgError{Code: "57P03"}, want: true},
-		{name: "postgres too many connections", err: &pgconn.PgError{Code: "53300"}, want: true},
-		{name: "postgres connection exception", err: &pgconn.PgError{Code: "08006"}, want: true},
-		{name: "postgres auth failed", err: &pgconn.PgError{Code: "28P01"}, want: false},
-		{name: "postgres unique violation", err: &pgconn.PgError{Code: "23505"}, want: false},
+		{name: "postgres serialization", err: &pgconn.PgError{Code: pgerrcode.SerializationFailure}, want: true},
+		{name: "postgres deadlock", err: &pgconn.PgError{Code: pgerrcode.DeadlockDetected}, want: true},
+		{name: "postgres admin shutdown", err: &pgconn.PgError{Code: pgerrcode.AdminShutdown}, want: true},
+		{name: "postgres crash shutdown", err: &pgconn.PgError{Code: pgerrcode.CrashShutdown}, want: true},
+		{name: "postgres cannot connect now", err: &pgconn.PgError{Code: pgerrcode.CannotConnectNow}, want: true},
+		{name: "postgres too many connections", err: &pgconn.PgError{Code: pgerrcode.TooManyConnections}, want: true},
+		{name: "postgres connection exception", err: &pgconn.PgError{Code: pgerrcode.ConnectionFailure}, want: true},
+		{name: "postgres auth failed", err: &pgconn.PgError{Code: pgerrcode.InvalidPassword}, want: false},
+		{name: "postgres unique violation", err: &pgconn.PgError{Code: pgerrcode.UniqueViolation}, want: false},
 		{name: "ordinary", err: errors.New("syntax error"), want: false},
 	}
 

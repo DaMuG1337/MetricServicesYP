@@ -102,7 +102,7 @@ func TestMakeJSONRequest_Success(t *testing.T) {
 
 			logger := zap.NewNop().Sugar()
 			// Отправляем батч из одного элемента
-			err := makeJSONBatchRequest([]models.Metrics{tt.metrics}, cfg, logger)
+			err := makeJSONBatchRequest([]models.Metrics{tt.metrics}, cfg, newSendClient(nil), logger)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -175,7 +175,7 @@ func TestMakeJSONBatchRequest_RetriesTransientStatus(t *testing.T) {
 		Value: floatPtr(123.45),
 	}}
 
-	if err := makeJSONBatchRequest(metrics, cfg, zap.NewNop().Sugar()); err != nil {
+	if err := makeJSONBatchRequest(metrics, cfg, newSendClient(nil), zap.NewNop().Sugar()); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := calls.Load(); got != 2 {
@@ -203,7 +203,7 @@ func TestMakeJSONBatchRequest_DoesNotRetryPermanentStatus(t *testing.T) {
 		Value: floatPtr(1),
 	}}
 
-	if err := makeJSONBatchRequest(metrics, cfg, zap.NewNop().Sugar()); err == nil {
+	if err := makeJSONBatchRequest(metrics, cfg, newSendClient(nil), zap.NewNop().Sugar()); err == nil {
 		t.Fatal("expected error for 400 status")
 	}
 	if got := calls.Load(); got != 1 {
@@ -229,10 +229,10 @@ func TestRangeMetrics_KeepsPollCountWhenSendingFails(t *testing.T) {
 		counter: map[string]int64{"PollCount": 7},
 	}
 
-	rangeMetrics(m, cfg, zap.NewNop().Sugar())
+	rangeMetrics(m, cfg, newSendClient(nil), zap.NewNop().Sugar())
 
-	if got := calls.Load(); got != sendMetricsMaxAttempts {
-		t.Fatalf("calls = %d, want %d", got, sendMetricsMaxAttempts)
+	if got := calls.Load(); got != sendMetricsRetryMax+1 {
+		t.Fatalf("calls = %d, want %d", got, sendMetricsRetryMax+1)
 	}
 	if got := m.counter["PollCount"]; got != 7 {
 		t.Fatalf("PollCount = %d, want 7", got)

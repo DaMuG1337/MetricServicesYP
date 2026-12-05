@@ -7,31 +7,32 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.uber.org/zap"
 )
 
 const (
-	dbConnectMaxAttempts = 5
-	dbPingTimeout        = 2 * time.Second
-	dbRetryBaseDelay     = 500 * time.Millisecond
-	dbRetryMaxDelay      = 5 * time.Second
+	// MaxAttempts — первая попытка и три дополнительных повтора.
+	MaxAttempts   = 4
+	dbPingTimeout = 2 * time.Second
 )
+
+// RetryDelays — задержки после первой, второй и третьей неудачных попыток.
+var RetryDelays = [3]time.Duration{1 * time.Second, 3 * time.Second, 5 * time.Second}
 
 func NewBD(ctx context.Context, dsn string, logger *zap.SugaredLogger) (*sql.DB, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		logger.Errorw("Ошибка открытия БД", "error", err)
 		return nil, err
 	}
 
 	var lastErr error
 
-	for attempt := 1; attempt <= dbConnectMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= MaxAttempts; attempt++ {
 		pingCtx, cancel := context.WithTimeout(ctx, dbPingTimeout)
 		err := db.PingContext(pingCtx)
 		cancel()
@@ -41,13 +42,15 @@ func NewBD(ctx context.Context, dsn string, logger *zap.SugaredLogger) (*sql.DB,
 		}
 
 		lastErr = err
-		logger.Warnw("БД пока недоступна", "попытка", attempt, "error", err)
 
-		if !isRetriableDBError(err) || attempt == dbConnectMaxAttempts {
+		if !isRetriableDBError(err) || attempt == MaxAttempts {
 			break
 		}
 
+		logger.Warnw("БД пока недоступна", "попытка", attempt, "error", err)
+
 		if err := waitRetry(ctx, attempt); err != nil {
+			lastErr = err
 			break
 		}
 	}
@@ -60,11 +63,11 @@ func waitRetry(ctx context.Context, attempt int) error {
 	if attempt < 1 {
 		attempt = 1
 	}
-
-	delay := dbRetryBaseDelay * time.Duration(1<<(attempt-1))
-	if delay > dbRetryMaxDelay {
-		delay = dbRetryMaxDelay
+	if attempt > len(RetryDelays) {
+		attempt = len(RetryDelays)
 	}
+
+	delay := RetryDelays[attempt-1]
 
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -108,10 +111,15 @@ func isRetriableDBError(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
-		case "40001", "40P01", "57P01", "57P02", "57P03", "53300":
+		case pgerrcode.SerializationFailure,
+			pgerrcode.DeadlockDetected,
+			pgerrcode.AdminShutdown,
+			pgerrcode.CrashShutdown,
+			pgerrcode.CannotConnectNow,
+			pgerrcode.TooManyConnections:
 			return true
 		}
-		return strings.HasPrefix(pgErr.Code, "08")
+		return pgerrcode.IsConnectionException(pgErr.Code)
 	}
 
 	return false

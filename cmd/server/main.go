@@ -3,8 +3,14 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/DaMuG1337/MetricServices/internal/config"
 	db "github.com/DaMuG1337/MetricServices/internal/database"
@@ -18,6 +24,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const shutdownTimeout = 10 * time.Second
+
 func main() {
 	logger, err := logpkg.New()
 	if err != nil {
@@ -28,8 +36,9 @@ func main() {
 
 	var metricsStorage handler.Storage
 	var database *sql.DB
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	if cfg.DSN != "" {
 		database, err = db.NewBD(ctx, cfg.DSN, logger)
@@ -85,5 +94,29 @@ func run(ctx context.Context, cfg config.ConfigServer, metricsStorage handler.St
 	r.Post("/updates/", app.UpdateMetrics)
 	r.Post("/updates", app.UpdateMetrics)
 
-	return http.ListenAndServe(cfg.FlagRunAddr, r)
+	server := &http.Server{
+		Addr:    cfg.FlagRunAddr,
+		Handler: r,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	select {
+	case err := <-serverErr:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+			return fmt.Errorf("остановка сервера: %w", err)
+		}
+		return nil
+	}
 }

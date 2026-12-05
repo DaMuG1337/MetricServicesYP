@@ -7,6 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/DaMuG1337/MetricServices/internal/models"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 )
@@ -39,7 +40,7 @@ func TestUpdateMetrics_Success(t *testing.T) {
 func TestUpdateMetrics_RetriesTransientBeginError(t *testing.T) {
 	s, mock := newTestDBStorage(t)
 
-	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: "40001"})
+	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 
 	mock.ExpectBegin()
 	gaugeStmt, counterStmt := expectUpdateMetricsStatements(mock)
@@ -70,7 +71,7 @@ func TestUpdateMetrics_RetriesTransientExecErrorAndRollsBack(t *testing.T) {
 	gaugeStmt, _ := expectUpdateMetricsStatements(mock)
 	gaugeStmt.ExpectExec().
 		WithArgs("Alloc", models.Gauge, 1.5).
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectRollback()
 
 	mock.ExpectBegin()
@@ -103,7 +104,7 @@ func TestUpdateMetricsOnce_CommitErrorSetsCommitStarted(t *testing.T) {
 	gaugeStmt.ExpectExec().
 		WithArgs("Alloc", models.Gauge, 1.5).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit().WillReturnError(&pgconn.PgError{Code: "40001"})
+	mock.ExpectCommit().WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 
 	err, commitStarted := s.updateMetricsOnce(context.Background(), []models.Metrics{
 		{ID: "Alloc", MType: models.Gauge, Value: float64Ptr(1.5)},
@@ -116,7 +117,7 @@ func TestUpdateMetricsOnce_CommitErrorSetsCommitStarted(t *testing.T) {
 	}
 
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
+	if !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.SerializationFailure {
 		t.Fatalf("updateMetricsOnce() error = %v, want PostgreSQL error 40001", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -127,7 +128,7 @@ func TestUpdateMetricsOnce_CommitErrorSetsCommitStarted(t *testing.T) {
 func TestUpdateMetrics_DoesNotRetryPermanentError(t *testing.T) {
 	s, mock := newTestDBStorage(t)
 
-	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: "28P01"})
+	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: pgerrcode.InvalidPassword})
 
 	err := s.UpdateMetrics(context.Background(), []models.Metrics{
 		{ID: "Alloc", MType: models.Gauge, Value: float64Ptr(1.5)},
@@ -137,7 +138,7 @@ func TestUpdateMetrics_DoesNotRetryPermanentError(t *testing.T) {
 	}
 
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "28P01" {
+	if !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.InvalidPassword {
 		t.Fatalf("UpdateMetrics() error = %v, want PostgreSQL error 28P01", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -149,7 +150,7 @@ func TestSetGauge_RetriesTransientError(t *testing.T) {
 	s, mock := newTestDBStorage(t)
 
 	mock.ExpectExec("(?s)INSERT INTO metrics.*value").
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectExec("(?s)INSERT INTO metrics.*value").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -165,7 +166,7 @@ func TestSetGauge_DoesNotRetryPermanentError(t *testing.T) {
 	s, mock := newTestDBStorage(t)
 
 	mock.ExpectExec("(?s)INSERT INTO metrics.*value").
-		WillReturnError(&pgconn.PgError{Code: "28P01"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.InvalidPassword})
 
 	err := s.SetGauge("Alloc", 1.5)
 	if err == nil {
@@ -173,7 +174,7 @@ func TestSetGauge_DoesNotRetryPermanentError(t *testing.T) {
 	}
 
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "28P01" {
+	if !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.InvalidPassword {
 		t.Fatalf("SetGauge() error = %v, want PostgreSQL error 28P01", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -181,20 +182,36 @@ func TestSetGauge_DoesNotRetryPermanentError(t *testing.T) {
 	}
 }
 
-func TestAddCounter_DoesNotRetryTransientError(t *testing.T) {
+func TestAddCounter_RetriesTransientError(t *testing.T) {
 	s, mock := newTestDBStorage(t)
 
 	mock.ExpectExec("(?s)INSERT INTO metrics.*delta").
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
+	mock.ExpectExec("(?s)INSERT INTO metrics.*delta").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := s.AddCounter("PollCount", 2); err != nil {
+		t.Fatalf("AddCounter() error = %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestAddCounter_DoesNotRetryPermanentError(t *testing.T) {
+	s, mock := newTestDBStorage(t)
+
+	mock.ExpectExec("(?s)INSERT INTO metrics.*delta").
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.InvalidPassword})
 
 	err := s.AddCounter("PollCount", 2)
 	if err == nil {
-		t.Fatal("AddCounter() error = nil, want error")
+		t.Fatal("AddCounter() error = nil, want permanent error")
 	}
 
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
-		t.Fatalf("AddCounter() error = %v, want original PostgreSQL error 40001", err)
+	if !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.InvalidPassword {
+		t.Fatalf("AddCounter() error = %v, want PostgreSQL error 28P01", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
@@ -206,7 +223,7 @@ func TestGetGauge_RetriesTransientError(t *testing.T) {
 
 	mock.ExpectQuery("(?s)SELECT value FROM metrics.*type").
 		WithArgs("Alloc", models.Gauge).
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectQuery("(?s)SELECT value FROM metrics.*type").
 		WithArgs("Alloc", models.Gauge).
 		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(1.5))
@@ -247,7 +264,7 @@ func TestGetGauge_DoesNotRetryPermanentError(t *testing.T) {
 
 	mock.ExpectQuery("(?s)SELECT value FROM metrics.*type").
 		WithArgs("Alloc", models.Gauge).
-		WillReturnError(&pgconn.PgError{Code: "28P01"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.InvalidPassword})
 
 	value, ok := s.GetGauge("Alloc")
 	if ok {
@@ -266,7 +283,7 @@ func TestGetCounter_RetriesTransientError(t *testing.T) {
 
 	mock.ExpectQuery("(?s)SELECT delta FROM metrics.*type").
 		WithArgs("PollCount", models.Counter).
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectQuery("(?s)SELECT delta FROM metrics.*type").
 		WithArgs("PollCount", models.Counter).
 		WillReturnRows(sqlmock.NewRows([]string{"delta"}).AddRow(int64(7)))
@@ -288,7 +305,7 @@ func TestGetAllGauges_RetriesTransientQueryError(t *testing.T) {
 
 	mock.ExpectQuery("(?s)SELECT id, value FROM metrics.*type").
 		WithArgs(models.Gauge).
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectQuery("(?s)SELECT id, value FROM metrics.*type").
 		WithArgs(models.Gauge).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "value"}).
@@ -312,7 +329,7 @@ func TestGetAllCounters_RetriesTransientQueryError(t *testing.T) {
 
 	mock.ExpectQuery("(?s)SELECT id, delta FROM metrics.*type").
 		WithArgs(models.Counter).
-		WillReturnError(&pgconn.PgError{Code: "40001"})
+		WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectQuery("(?s)SELECT id, delta FROM metrics.*type").
 		WithArgs(models.Counter).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "delta"}).

@@ -3,12 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"runtime"
 	"time"
@@ -17,16 +15,36 @@ import (
 	"github.com/DaMuG1337/MetricServices/internal/gzip/compress"
 	"github.com/DaMuG1337/MetricServices/internal/logger"
 	"github.com/DaMuG1337/MetricServices/internal/models"
+	"github.com/hashicorp/go-retryablehttp"
 	"go.uber.org/zap"
 )
 
 const (
-	sendMetricsMaxAttempts = 3                      // кол-во попыток максимум
-	sendMetricsBaseDelay   = 100 * time.Millisecond // задержка
-	sendMetricsTimeout     = 5 * time.Second        // окончательное максимальное время
+	sendMetricsRetryMax = 3               // 3 повтора после первой попытки
+	sendMetricsTimeout  = 5 * time.Second // таймаут одного запроса
 )
 
-var sendClient = &http.Client{Timeout: sendMetricsTimeout}
+// newSendClient создаёт HTTP-клиент, который сам повторяет запросы
+// при временных сетевых ошибках и 5xx-ответах. Бизнес-логика
+// (makeJSONBatchRequest) не знает о количестве попыток.
+func newSendClient(transport http.RoundTripper) *http.Client {
+	retryClient := retryablehttp.NewClient()
+	retryClient.HTTPClient.Transport = transport
+	retryClient.HTTPClient.Timeout = sendMetricsTimeout
+	retryClient.RetryMax = sendMetricsRetryMax
+	retryClient.RetryWaitMin = time.Second
+	retryClient.RetryWaitMax = 5 * time.Second
+	retryClient.Backoff = func(_ time.Duration, _ time.Duration, attemptNum int, _ *http.Response) time.Duration {
+		// delays[attemptNum] — задержка после попытки attemptNum+1
+		delays := [3]time.Duration{1 * time.Second, 3 * time.Second, 5 * time.Second}
+		if attemptNum < len(delays) {
+			return delays[attemptNum]
+		}
+		return delays[len(delays)-1]
+	}
+	retryClient.Logger = nil
+	return retryClient.StandardClient()
+}
 
 // инициализирую метрику с 2 типами
 type Metrics struct {
@@ -46,6 +64,7 @@ func main() {
 		log.Fatal("Ошибка запуска логгера", err)
 	}
 	cfg := config.AgentFlags(logger)
+	sendClient := newSendClient(nil)
 
 	var met runtime.MemStats
 	pollInterval := cfg.Poll.FlagPollInterval
@@ -58,7 +77,7 @@ func main() {
 		pollCount++
 
 		if pollCount%(reportInterval/pollInterval) == 0 {
-			rangeMetrics(&m, cfg, logger)
+			rangeMetrics(&m, cfg, sendClient, logger)
 		}
 
 		time.Sleep(time.Duration(pollInterval) * time.Second)
@@ -98,7 +117,7 @@ func addMetric(met runtime.MemStats, m *Metrics) {
 	m.gauge["TotalAlloc"] = float64(met.TotalAlloc)
 }
 
-func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) {
+func rangeMetrics(m *Metrics, cfg config.ConfigAgent, client *http.Client, logger *zap.SugaredLogger) {
 	// 1. Собираем батч
 	var batch []models.Metrics
 
@@ -121,7 +140,7 @@ func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger)
 
 	// 2. Если батч не пустой — отправляем
 	if len(batch) > 0 {
-		if err := makeJSONBatchRequest(batch, cfg, logger); err != nil {
+		if err := makeJSONBatchRequest(batch, cfg, client, logger); err != nil {
 			logger.Errorw("ошибка отправки батча", "error", err)
 
 			return
@@ -132,123 +151,51 @@ func rangeMetrics(m *Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger)
 	m.counter["PollCount"] = 0
 }
 
-func makeJSONBatchRequest(metrics []models.Metrics, cfg config.ConfigAgent, logger *zap.SugaredLogger) error {
+func makeJSONBatchRequest(metrics []models.Metrics, cfg config.ConfigAgent, client *http.Client, logger *zap.SugaredLogger) error {
 	body, err := json.Marshal(metrics)
 	if err != nil {
-		logger.Errorw("Ошибка на этапе считывания JSON", "error", err)
-		return err
+		return fmt.Errorf("сериализация батча: %w", err)
 	}
 
 	compressed, err := compress.Compress(body)
 	if err != nil {
-		logger.Errorw("Ошибка на этапе сжатия JSON", "error", err)
-		return err
+		return fmt.Errorf("сжатие батча: %w", err)
 	}
 
 	url := fmt.Sprintf("http://%s/updates/", cfg.Server.FlagRunAddr)
 	start := time.Now()
 
-	var lastErr error
-	for attempt := 1; attempt <= sendMetricsMaxAttempts; attempt++ {
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressed))
-		if err != nil {
-			logger.Errorw("Ошибка на этапе выполнения запроса", "error", err)
-			return err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Content-Encoding", "gzip")
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressed))
+	if err != nil {
+		return fmt.Errorf("создание запроса: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
 
-		logger.Infow("request",
-			"URL", url,
-			"Метод", http.MethodPost,
-			"Попытка", attempt,
-		)
+	logger.Infow("request",
+		"URL", url,
+		"Метод", http.MethodPost,
+	)
 
-		resp, err := sendClient.Do(req)
-		if err != nil {
-			lastErr = err
-			logger.Warnw("Ошибка на этапе отправки запроса", "error", err, "Попытка", attempt)
-
-			if !isRetriableSendError(err) || attempt == sendMetricsMaxAttempts {
-				return fmt.Errorf("отправка батча: %w", err)
-			}
-
-			time.Sleep(sendMetricsBackoff(attempt))
-			continue
-		}
-
-		status := resp.StatusCode
-		_, _ = io.Copy(io.Discard, resp.Body)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("отправка батча: %w", err)
+	}
+	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			logger.Warnw("Ошибка закрытия тела ответа", "error", closeErr)
 		}
+	}()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
-		if status == http.StatusOK {
-			logger.Infow("response",
-				"Статус", status,
-				"Размер", len(compressed),
-				"Время выполнения", time.Since(start),
-				"Попыток", attempt,
-			)
-			return nil
-		}
-
-		lastErr = fmt.Errorf("запрос выполнен с кодом %d", status)
-		logger.Warnw("Неожиданный статус ответа", "Статус", status, "Попытка", attempt)
-
-		if !isRetriableHTTPStatus(status) || attempt == sendMetricsMaxAttempts {
-			return lastErr
-		}
-
-		time.Sleep(sendMetricsBackoff(attempt))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("запрос выполнен с кодом %d", resp.StatusCode)
 	}
 
-	return lastErr
-}
-
-func sendMetricsBackoff(attempt int) time.Duration {
-	if attempt < 1 {
-		attempt = 1
-	}
-	return sendMetricsBaseDelay * time.Duration(1<<(attempt-1))
-}
-
-func isRetriableHTTPStatus(code int) bool {
-	switch code {
-	case http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
-}
-func isRetriableSendError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		return true
-	}
-
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return dnsErr.IsTimeout || dnsErr.IsTemporary || dnsErr.IsNotFound
-	}
-
-	return false
+	logger.Infow("response",
+		"Статус", resp.StatusCode,
+		"Размер", len(compressed),
+		"Время выполнения", time.Since(start),
+	)
+	return nil
 }

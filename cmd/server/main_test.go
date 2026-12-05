@@ -240,6 +240,17 @@ func TestApp_CheckDB(t *testing.T) {
 	// Получаем хендлер, передав ему мок-базу
 	handlerFunc := app.CheckDB(db)
 
+	t.Run("База не сконфигурирована", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+		w := httptest.NewRecorder()
+
+		app.CheckDB(nil)(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("код = %d, ожидался %d", w.Code, http.StatusOK)
+		}
+	})
+
 	tests := []struct {
 		name        string
 		mockPingErr error

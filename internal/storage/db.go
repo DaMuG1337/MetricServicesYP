@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	dbWriteMaxAttempts    = 3
 	dbWriteAttemptTimeout = 3 * time.Second
 )
 
@@ -37,7 +36,6 @@ func (s *DBStorage) SetGauge(name string, value float64) error {
 	`, name, models.Gauge, value)
 
 	if err != nil {
-		s.logger.Errorw("ошибка записи gauge", "error", err)
 		return err
 	}
 	return nil
@@ -105,7 +103,6 @@ func (s *DBStorage) SetCounter(name string, value int64) error {
 	`, name, models.Counter, value)
 
 	if err != nil {
-		s.logger.Errorw("Ошибка установки Counter", "error", err)
 		return err
 	}
 	return nil
@@ -131,13 +128,12 @@ func (s *DBStorage) GetCounter(name string) (int64, bool) {
 }
 
 func (s *DBStorage) AddCounter(name string, value int64) error {
-	_, err := s.db.Exec(`
+	err := s.execWithRetry(context.Background(), `
 		INSERT INTO metrics (id, type, delta)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, delta = COALESCE(metrics.delta, 0) + EXCLUDED.delta, value = NULL`,
 		name, models.Counter, value)
 	if err != nil {
-		s.logger.Errorw("Ошибка при сложении Counter", "error", err)
 		return err
 	}
 	return nil
@@ -205,18 +201,19 @@ func (s *DBStorage) GetAllMetrics() []models.Metrics {
 func (s *DBStorage) UpdateMetrics(ctx context.Context, metrics []models.Metrics) error {
 	var lastErr error
 
-	for attempt := 1; attempt <= dbWriteMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= dbpkg.MaxAttempts; attempt++ {
 		err, commitStarted := s.updateMetricsOnce(ctx, metrics)
 		if err == nil {
 			return nil
 		}
 
 		lastErr = err
-		s.logger.Warnw("ошибка записи батча в БД", "попытка", attempt, "error", err)
 
-		if commitStarted || !dbpkg.IsRetriableDBError(err) || attempt == dbWriteMaxAttempts {
+		if commitStarted || !dbpkg.IsRetriableDBError(err) || attempt == dbpkg.MaxAttempts {
 			break
 		}
+
+		s.logger.Warnw("ошибка записи батча в БД", "попытка", attempt, "error", err)
 
 		if err := dbpkg.WaitRetry(ctx, attempt); err != nil {
 			lastErr = err
@@ -237,8 +234,7 @@ func (s *DBStorage) execWithRetry(ctx context.Context, query string, args ...any
 func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metrics) (error, bool) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		s.logger.Errorw("Ошибка начала транзакции", "error", err)
-		return err, false
+		return fmt.Errorf("начало транзакции: %w", err), false
 	}
 	defer tx.Rollback()
 
@@ -247,8 +243,7 @@ func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metr
 		ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, value = EXCLUDED.value, delta = NULL
 	`)
 	if err != nil {
-		s.logger.Errorw("Ошибка подготовки запроса для Gauge", "error", err)
-		return err, false
+		return fmt.Errorf("подготовка запроса для gauge: %w", err), false
 	}
 	defer stmtGauge.Close()
 
@@ -257,8 +252,7 @@ func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metr
 		ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, delta = COALESCE(metrics.delta, 0) + EXCLUDED.delta, value = NULL
 	`)
 	if err != nil {
-		s.logger.Errorw("Ошибка подготовки запроса для Counter", "error", err)
-		return err, false
+		return fmt.Errorf("подготовка запроса для counter: %w", err), false
 	}
 	defer stmtCounter.Close()
 
@@ -267,14 +261,12 @@ func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metr
 		case models.Gauge:
 			if m.Value != nil {
 				if _, err := stmtGauge.ExecContext(ctx, m.ID, m.MType, *m.Value); err != nil {
-					s.logger.Errorw("Ошибка вставки Gauge в батче", "id", m.ID, "error", err)
 					return fmt.Errorf("ошибка вставки gauge %s: %w", m.ID, err), false
 				}
 			}
 		case models.Counter:
 			if m.Delta != nil {
 				if _, err := stmtCounter.ExecContext(ctx, m.ID, m.MType, *m.Delta); err != nil {
-					s.logger.Errorw("Ошибка вставки Counter в батче", "id", m.ID, "error", err)
 					return fmt.Errorf("ошибка вставки counter %s: %w", m.ID, err), false
 				}
 			}
@@ -282,8 +274,7 @@ func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metr
 	}
 
 	if err := tx.Commit(); err != nil {
-		s.logger.Errorw("Ошибка коммита транзакции", "error", err)
-		return err, true
+		return fmt.Errorf("коммит транзакции: %w", err), true
 	}
 
 	return nil, false
@@ -292,7 +283,7 @@ func (s *DBStorage) updateMetricsOnce(ctx context.Context, metrics []models.Metr
 func (s *DBStorage) withRetry(ctx context.Context, operation string, fn func(context.Context) error) error {
 	var lastErr error
 
-	for attempt := 1; attempt <= dbWriteMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= dbpkg.MaxAttempts; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, dbWriteAttemptTimeout)
 		err := fn(attemptCtx)
 		cancel()
@@ -303,7 +294,7 @@ func (s *DBStorage) withRetry(ctx context.Context, operation string, fn func(con
 
 		lastErr = err
 
-		if !dbpkg.IsRetriableDBError(err) || attempt == dbWriteMaxAttempts {
+		if !dbpkg.IsRetriableDBError(err) || attempt == dbpkg.MaxAttempts {
 			break
 		}
 

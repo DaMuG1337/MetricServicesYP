@@ -194,8 +194,9 @@ func (a *App) GetAllMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) CheckDB(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Без БД сервер работает на in-memory или файловом хранилище и полностью функционален.
 		if db == nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		if err := db.PingContext(r.Context()); err != nil {

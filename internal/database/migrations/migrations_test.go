@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 )
@@ -48,7 +49,7 @@ func TestMigrate_RetriesTransientBeginError(t *testing.T) {
 
 	dir := migrationEntries(t)
 
-	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: "40001"})
+	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectBegin()
 	expectMigrationExecs(mock, dir)
 	mock.ExpectCommit()
@@ -74,7 +75,7 @@ func TestMigrate_RetriesTransientExecErrorAndRollsBack(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectExec("(?s).*").WillReturnError(&pgconn.PgError{Code: "40001"})
+	mock.ExpectExec("(?s).*").WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
 	mock.ExpectRollback()
 
 	mock.ExpectBegin()
