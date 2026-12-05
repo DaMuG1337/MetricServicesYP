@@ -192,11 +192,16 @@ func (a *App) GetAllMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("</body></html>"))
 }
 
-func (a *App) CheckDB(db *sql.DB) http.HandlerFunc {
+func (a *App) CheckDB(db *sql.DB, dbConfigured bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Без БД сервер работает на in-memory или файловом хранилище и полностью функционален.
-		if db == nil {
+		// БД не настраивали: сервер работает на in-memory или файловом хранилище.
+		if !dbConfigured {
 			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// БД настроена, но подключиться не удалось.
+		if db == nil {
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		if err := db.PingContext(r.Context()); err != nil {

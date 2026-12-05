@@ -237,17 +237,25 @@ func TestApp_CheckDB(t *testing.T) {
 	// Создаем App БЕЗ базы (передаём nil в storage)
 	app := newTestApp(nil)
 
-	// Получаем хендлер, передав ему мок-базу
-	handlerFunc := app.CheckDB(db)
-
 	t.Run("База не сконфигурирована", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
 		w := httptest.NewRecorder()
 
-		app.CheckDB(nil)(w, req)
+		app.CheckDB(nil, false)(w, req)
 
 		if w.Code != http.StatusOK {
 			t.Errorf("код = %d, ожидался %d", w.Code, http.StatusOK)
+		}
+	})
+
+	t.Run("База сконфигурирована, но не подключена", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+		w := httptest.NewRecorder()
+
+		app.CheckDB(nil, true)(w, req)
+
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("код = %d, ожидался %d", w.Code, http.StatusInternalServerError)
 		}
 	})
 
@@ -271,7 +279,7 @@ func TestApp_CheckDB(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/ping", nil)
 			w := httptest.NewRecorder()
 
-			handlerFunc(w, req)
+			app.CheckDB(db, true)(w, req)
 
 			if w.Code != tt.wantCode {
 				t.Errorf("код = %d, ожидался %d", w.Code, tt.wantCode)

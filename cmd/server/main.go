@@ -90,7 +90,7 @@ func run(ctx context.Context, cfg config.ConfigServer, metricsStorage handler.St
 	r.Post("/value/", app.GetMetricsJSON)
 	r.Get("/value/{type}/{name}", app.GetMetrics)
 	r.Get("/", app.GetAllMetrics)
-	r.Get("/ping", app.CheckDB(database))
+	r.Get("/ping", app.CheckDB(database, cfg.DSN != ""))
 	r.Post("/updates/", app.UpdateMetrics)
 	r.Post("/updates", app.UpdateMetrics)
 
