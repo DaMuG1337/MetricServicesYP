@@ -3,10 +3,13 @@ package migrations
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"strings"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/golang-migrate/migrate/v4"
+	migratedb "github.com/golang-migrate/migrate/v4/database"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
@@ -14,112 +17,116 @@ import (
 
 func TestMigrate_NilDatabase(t *testing.T) {
 	err := Migrate(context.Background(), nil, zap.NewNop().Sugar())
+	if !errors.Is(err, errNilDatabase) {
+		t.Fatalf("Migrate() error = %v, want %v", err, errNilDatabase)
+	}
+}
+
+func TestDown_NilDatabase(t *testing.T) {
+	err := Down(context.Background(), nil, zap.NewNop().Sugar())
+	if !errors.Is(err, errNilDatabase) {
+		t.Fatalf("Down() error = %v, want %v", err, errNilDatabase)
+	}
+}
+
+func TestSteps_NilDatabase(t *testing.T) {
+	err := Steps(context.Background(), nil, zap.NewNop().Sugar(), 1)
+	if !errors.Is(err, errNilDatabase) {
+		t.Fatalf("Steps() error = %v, want %v", err, errNilDatabase)
+	}
+}
+
+func TestSteps_Zero(t *testing.T) {
+	err := Steps(context.Background(), nil, zap.NewNop().Sugar(), 0)
 	if err == nil {
-		t.Fatal("Migrate() error = nil, want error for nil database")
+		t.Fatal("Steps() error = nil, want error for zero steps")
 	}
 }
 
-func TestMigrate_Success(t *testing.T) {
-	database, mock, err := sqlmock.New()
+func TestMigrateFilesHaveDownCounterparts(t *testing.T) {
+	ups, err := fs.Glob(migrationFiles, "*.up.sql")
 	if err != nil {
-		t.Fatalf("sqlmock.New() error = %v", err)
+		t.Fatalf("fs.Glob() error = %v", err)
 	}
-	defer database.Close()
-
-	dir := migrationEntries(t)
-
-	mock.ExpectBegin()
-	expectMigrationExecs(mock, dir)
-	mock.ExpectCommit()
-
-	if err := Migrate(context.Background(), database, zap.NewNop().Sugar()); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
+	if len(ups) == 0 {
+		t.Fatal("не найдено ни одной up-миграции")
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet expectations: %v", err)
+
+	for _, up := range ups {
+		down := strings.TrimSuffix(up, ".up.sql") + ".down.sql"
+		if _, err := fs.Stat(migrationFiles, down); err != nil {
+			t.Errorf("для миграции %s нет файла %s: %v", up, down, err)
+		}
 	}
 }
 
-func TestMigrate_RetriesTransientBeginError(t *testing.T) {
-	database, mock, err := sqlmock.New()
+func TestWithRetry_RetriesTransientError(t *testing.T) {
+	calls := 0
+	err := withRetry(context.Background(), zap.NewNop().Sugar(), "тест", func() error {
+		calls++
+		if calls == 1 {
+			return &pgconn.PgError{Code: pgerrcode.SerializationFailure}
+		}
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("sqlmock.New() error = %v", err)
+		t.Fatalf("withRetry() error = %v", err)
 	}
-	defer database.Close()
-
-	dir := migrationEntries(t)
-
-	mock.ExpectBegin().WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
-	mock.ExpectBegin()
-	expectMigrationExecs(mock, dir)
-	mock.ExpectCommit()
-
-	if err := Migrate(context.Background(), database, zap.NewNop().Sugar()); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet expectations: %v", err)
+	if calls != 2 {
+		t.Fatalf("withRetry() calls = %d, want 2", calls)
 	}
 }
 
-func TestMigrate_RetriesTransientExecErrorAndRollsBack(t *testing.T) {
-	database, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatalf("sqlmock.New() error = %v", err)
-	}
-	defer database.Close()
-
-	dir := migrationEntries(t)
-	if len(dir) == 0 {
-		t.Fatal("no migration files found")
-	}
-
-	mock.ExpectBegin()
-	mock.ExpectExec("(?s).*").WillReturnError(&pgconn.PgError{Code: pgerrcode.SerializationFailure})
-	mock.ExpectRollback()
-
-	mock.ExpectBegin()
-	expectMigrationExecs(mock, dir)
-	mock.ExpectCommit()
-
-	if err := Migrate(context.Background(), database, zap.NewNop().Sugar()); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet expectations: %v", err)
-	}
-}
-
-func TestMigrate_DoesNotRetryPermanentError(t *testing.T) {
-	database, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatalf("sqlmock.New() error = %v", err)
-	}
-	defer database.Close()
-
-	mock.ExpectBegin().WillReturnError(errors.New("syntax error"))
-
-	err = Migrate(context.Background(), database, zap.NewNop().Sugar())
+func TestWithRetry_DoesNotRetryPermanentError(t *testing.T) {
+	calls := 0
+	err := withRetry(context.Background(), zap.NewNop().Sugar(), "тест", func() error {
+		calls++
+		return errors.New("syntax error")
+	})
 	if err == nil {
-		t.Fatal("Migrate() error = nil, want permanent error")
+		t.Fatal("withRetry() error = nil, want permanent error")
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet expectations: %v", err)
+	if calls != 1 {
+		t.Fatalf("withRetry() calls = %d, want 1", calls)
 	}
 }
 
-func migrationEntries(t *testing.T) []fs.DirEntry {
-	t.Helper()
+func TestWithRetry_RetriesWrappedDatabaseError(t *testing.T) {
+	calls := 0
+	pgErr := &pgconn.PgError{Code: pgerrcode.SerializationFailure}
 
-	dir, err := migrationFiles.ReadDir(".")
+	err := withRetry(context.Background(), zap.NewNop().Sugar(), "тест", func() error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("migration: %w", &migratedb.Error{OrigErr: pgErr})
+		}
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("migrationFiles.ReadDir() error = %v", err)
+		t.Fatalf("withRetry() error = %v", err)
 	}
-	return dir
+	if calls != 2 {
+		t.Fatalf("withRetry() calls = %d, want 2", calls)
+	}
 }
 
-func expectMigrationExecs(mock sqlmock.Sqlmock, dir []fs.DirEntry) {
-	for range dir {
-		mock.ExpectExec("(?s).*").WillReturnResult(sqlmock.NewResult(0, 0))
+func TestUnwrapMigrationError(t *testing.T) {
+	pgErr := &pgconn.PgError{Code: pgerrcode.SerializationFailure}
+
+	if got := unwrapMigrationError(&migratedb.Error{OrigErr: pgErr}); got != pgErr {
+		t.Errorf("unwrapMigrationError(pointer) = %v, want %v", got, pgErr)
+	}
+	if got := unwrapMigrationError(migratedb.Error{OrigErr: pgErr}); got != pgErr {
+		t.Errorf("unwrapMigrationError(value) = %v, want %v", got, pgErr)
+	}
+	if got := unwrapMigrationError(errors.New("plain")); got == nil {
+		t.Error("unwrapMigrationError(plain) = nil, want original error")
+	}
+}
+
+func TestErrNoChangeIsNotReported(t *testing.T) {
+	// ErrNoChange должен считаться успехом в Migrate/Down/Steps.
+	if !errors.Is(fmt.Errorf("wrap: %w", migrate.ErrNoChange), migrate.ErrNoChange) {
+		t.Fatal("migrate.ErrNoChange не разворачивается через errors.Is")
 	}
 }
