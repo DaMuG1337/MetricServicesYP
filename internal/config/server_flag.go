@@ -12,6 +12,7 @@ type ConfigServer struct {
 	FlagRunAddr string
 	Save        SaveParam
 	DSN         string
+	Key         string
 }
 
 type SaveParam struct {
@@ -21,18 +22,27 @@ type SaveParam struct {
 }
 
 func ServerFlags(logger *zap.SugaredLogger) ConfigServer {
+	return parseServerFlags(logger, os.Args[1:])
+}
+
+func parseServerFlags(logger *zap.SugaredLogger, args []string) ConfigServer {
 	var c ConfigServer
 	c.FlagRunAddr = "localhost:8080"
 	c.Save.Interval = 300
 	c.Save.FilePath = "metrics.json"
 	c.Save.LoadFile = false
 
-	flag.StringVar(&c.FlagRunAddr, "a", "localhost:8080", "address and port to run server")
-	flag.IntVar(&c.Save.Interval, "i", 300, "interval save to file")
-	flag.StringVar(&c.Save.FilePath, "f", "metrics.json", "file name save to metrics")
-	flag.BoolVar(&c.Save.LoadFile, "r", false, "load old metrics")
-	flag.StringVar(&c.DSN, "d", "", "DSN for database connection")
-	flag.Parse()
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	fs.StringVar(&c.FlagRunAddr, "a", "localhost:8080", "address and port to run server")
+	fs.IntVar(&c.Save.Interval, "i", 300, "interval save to file")
+	fs.StringVar(&c.Save.FilePath, "f", "metrics.json", "file name save to metrics")
+	fs.BoolVar(&c.Save.LoadFile, "r", false, "load old metrics")
+	fs.StringVar(&c.DSN, "d", "", "DSN for database connection")
+	fs.StringVar(&c.Key, "k", "", "HMAC-SHA256 secret key")
+
+	if err := fs.Parse(args); err != nil {
+		logger.Infof("ошибка разбора флагов сервера: %v", err)
+	}
 
 	if v, ok := os.LookupEnv("ADDRESS"); ok {
 		c.FlagRunAddr = v
@@ -57,5 +67,9 @@ func ServerFlags(logger *zap.SugaredLogger) ConfigServer {
 	if v, ok := os.LookupEnv("DATABASE_DSN"); ok {
 		c.DSN = v
 	}
+	if v := os.Getenv("KEY"); v != "" {
+		c.Key = v
+	}
+
 	return c
 }

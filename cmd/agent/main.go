@@ -15,6 +15,7 @@ import (
 	"github.com/DaMuG1337/MetricServices/internal/gzip/compress"
 	"github.com/DaMuG1337/MetricServices/internal/logger"
 	"github.com/DaMuG1337/MetricServices/internal/models"
+	"github.com/DaMuG1337/MetricServices/internal/sign"
 	"github.com/hashicorp/go-retryablehttp"
 	"go.uber.org/zap"
 )
@@ -171,6 +172,9 @@ func makeJSONBatchRequest(metrics []models.Metrics, cfg config.ConfigAgent, clie
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+	if cfg.Key != "" {
+		req.Header.Set(sign.Header, sign.Compute(compressed, []byte(cfg.Key)))
+	}
 
 	logger.Infow("request",
 		"URL", url,

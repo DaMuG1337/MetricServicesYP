@@ -19,6 +19,7 @@ import (
 	"github.com/DaMuG1337/MetricServices/internal/gzip"
 	"github.com/DaMuG1337/MetricServices/internal/handler"
 	logpkg "github.com/DaMuG1337/MetricServices/internal/logger"
+	"github.com/DaMuG1337/MetricServices/internal/sign"
 	"github.com/DaMuG1337/MetricServices/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -81,6 +82,9 @@ func run(ctx context.Context, cfg config.ConfigServer, metricsStorage handler.St
 	r := chi.NewRouter()
 
 	r.Use(logpkg.LogResponse(logger))
+	if cfg.Key != "" {
+		r.Use(sign.Middleware(cfg.Key))
+	}
 	r.Use(gzip.GzipMiddleware)
 
 	r.Post("/update/{type}/{name}/{value}", app.PostMetrics)
